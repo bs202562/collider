@@ -264,35 +264,57 @@ def main():
     parser.add_argument("--collider", type=Path, default=DEFAULT_COLLIDER)
     parser.add_argument("--max-full-solve", type=int, default=18, help="Max missing hex chars to solve completely on GPU (default: 18 = 72 bits)")
     parser.add_argument("--probe-secs", type=int, default=18, help="Probe duration for > max-full-solve ranges")
+    parser.add_argument("--offset", type=int, default=0, help="Hex offset from the trailing end (0 = trailing missing, >0 = middle missing)")
+    parser.add_argument("--only-n", type=int, default=None, help="Optional: benchmark only a single missing hex length n (1..20)")
     parser.add_argument("--seed", type=int, default=None, help="Optional deterministic seed (default: OS CSPRNG)")
     args = parser.parse_args()
 
     if not args.collider.exists():
         raise FileNotFoundError(f"collider binary not found at {args.collider}")
+    if args.offset < 0 or args.offset >= 64:
+        raise ValueError("--offset must be in [0, 63]")
+    if args.only_n is not None and not (1 <= args.only_n <= 20):
+        raise ValueError("--only-n must be in [1, 20]")
 
     rng = secrets.SystemRandom() if args.seed is None else __import__("random").Random(args.seed)
     rows = []
     measured_gpu_speeds = []
+    n_values = [args.only_n] if args.only_n is not None else list(range(1, 21))
 
     print("=" * 96)
-    print("EVM (secp256k1) Trailing Missing Hex Benchmark with theCollider (CUDA RCKangaroo)")
+    pos_desc = "Trailing" if args.offset == 0 else f"Middle (offset={args.offset} hex from right)"
+    print(f"EVM (secp256k1) {pos_desc} Missing Hex Benchmark with theCollider (CUDA RCKangaroo)")
     print("=" * 96)
 
-    for n in range(1, 21):
+    for n in n_values:
+        if args.offset + n > 64:
+            raise ValueError(f"offset ({args.offset}) + missing_hex ({n}) exceeds 64 hex chars")
         bits = 4 * n
+        shift_bits = 4 * args.offset
         priv = rng.randrange(1, N)
         mask = (1 << bits) - 1
-        delta = priv & mask
-        k_base = priv - delta
+        delta = (priv >> shift_bits) & mask
+        k_known = priv - (delta << shift_bits)
         Q = ec_mul(priv)
-        Q_base = ec_mul(k_base)
-        Q_shift = ec_add(Q, ec_neg(Q_base))
+        Q_known = ec_mul(k_known)
+        Q_diff = ec_add(Q, ec_neg(Q_known))
+        if shift_bits > 0:
+            inv_scale = pow(1 << shift_bits, -1, N)
+            Q_shift = ec_mul(inv_scale, Q_diff)
+        else:
+            Q_shift = Q_diff
         assert compress_pubkey(Q_shift) == compress_pubkey(ec_mul(delta))
+
+        priv_hex = f"{priv:064x}"
+        start_idx = 64 - args.offset - n
+        end_idx = 64 - args.offset
+        masked_priv = priv_hex[:start_idx] + ("?" * n) + priv_hex[end_idx:]
 
         sota_expected_ops = 1.15 * (2.0 ** (bits / 2.0))
 
         row = {
             "missing_hex": n,
+            "hex_offset": args.offset,
             "missing_bits": bits,
             "search_space": f"2^{bits}",
             "sota_expected_ops": round(sota_expected_ops, 2),
@@ -308,7 +330,7 @@ def main():
             "kangaroos": None,
             "est_gpu_time_s": None,
             "est_gpu_time_str": None,
-            "test_priv_prefix": f"0x{priv:064x}"[:18] + "...",
+            "masked_priv": "0x" + masked_priv,
             "test_delta_hex": f"0x{delta:0{n}x}",
         }
 
@@ -316,7 +338,7 @@ def main():
             t0 = time.perf_counter()
             rec, ops = cpu_secp256k1_kangaroo(Q_shift, bits)
             elapsed = time.perf_counter() - t0
-            assert rec == delta and (k_base + rec) == priv
+            assert rec == delta and (k_known + (rec << shift_bits)) == priv
             row.update(
                 mode="CPU-secp256k1-Kangaroo",
                 verified=True,
@@ -324,19 +346,19 @@ def main():
                 solve_wall_s=round(elapsed, 6),
                 collider_duration=format_duration(elapsed),
             )
-            print(f"[n={n:2d} | {bits:2d}b] CPU Kangaroo verified | ops={ops:,} | wall={format_duration(elapsed)}")
+            print(f"[n={n:2d} | {bits:2d}b | ofs={args.offset}] CPU Kangaroo verified | ops={ops:,} | wall={format_duration(elapsed)}")
         elif n <= 10:
             row.update(
                 mode="collider-skips-kangaroo(<=40b)->GPU-projected",
                 verified=False,
             )
-            print(f"[n={n:2d} | {bits:2d}b] collider routes <=40b to brute force; will project from measured GPU rate")
+            print(f"[n={n:2d} | {bits:2d}b | ofs={args.offset}] collider routes <=40b to brute force; will project from measured GPU rate")
         elif n <= args.max_full_solve:
             dp = pick_dp_bits(bits)
             timeout_s = 60 if n <= 16 else (180 if n == 17 else 600)
-            print(f"[n={n:2d} | {bits:2d}b] Running collider.exe CUDA RCKangaroo (dp={dp})...", flush=True)
+            print(f"[n={n:2d} | {bits:2d}b | ofs={args.offset}] Running collider.exe CUDA RCKangaroo (dp={dp})...", flush=True)
             res = run_collider_gpu(args.collider, bits, compress_pubkey(Q_shift), dp, timeout_s=timeout_s)
-            verified = res["solved"] and res["recovered_delta"] == delta and (k_base + res["recovered_delta"] == priv)
+            verified = res["solved"] and res["recovered_delta"] == delta and (k_known + (res["recovered_delta"] << shift_bits) == priv)
             if res["median_speed_mkeys"]:
                 measured_gpu_speeds.append(res["median_speed_mkeys"])
             row.update(
@@ -392,13 +414,14 @@ def main():
         r["est_gpu_time_str"] = format_duration(est_s)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path = OUTPUT_DIR / "summary.csv"
+    suffix = "" if (args.offset == 0 and args.only_n is None) else f"_ofs{args.offset}" + (f"_n{args.only_n}" if args.only_n else "")
+    csv_path = OUTPUT_DIR / f"summary{suffix}.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
 
-    json_path = OUTPUT_DIR / "summary.json"
+    json_path = OUTPUT_DIR / f"summary{suffix}.json"
     json_path.write_text(
         json.dumps({"ref_gpu_mkeys_s": ref_mkeys, "rows": rows}, indent=2, ensure_ascii=False),
         encoding="utf-8",
